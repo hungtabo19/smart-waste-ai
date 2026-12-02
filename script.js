@@ -1,16 +1,16 @@
-// 스마트 쓰레기 색상 라벨 인식 시스템 (Simple Color-Tag Scanner)
-const COLOR_TAGS = {
-  blue: { label: '플라스틱 (Plastic)', color: '#3b82f6', hexMatch: [20, 80, 150], guide: '내용물을 비우고 플라스틱으로 배출하세요.' },
-  yellow: { label: '종이 (Paper)', color: '#f59e0b', hexMatch: [200, 160, 20], guide: '테이프를 제거하고 종이류로 배출하세요.' },
-  gray: { label: '금속/캔 (Metal)', color: '#64748b', hexMatch: [100, 100, 100], guide: '내용물을 비우고 캔류로 배출하세요.' },
-  green: { label: '유리 (Glass)', color: '#10b981', guide: '깨지지 않게 병류로 배출하세요.' },
-  red: { label: '음식물 (Food)', color: '#ef4444', guide: '물기를 제거하고 음식물로 배출하세요.' }
+// 스마트 쓰레기 자동 분류 시스템 (리디자인 버전)
+const CATEGORIES = {
+  blue: { key: 'plastic', label: '플라스틱 (Plastic)', color: '#3b82f6', guide: '내용물을 비우고 플라스틱류로 배출하세요.' },
+  yellow: { key: 'paper', label: '종이 (Paper)', color: '#f59e0b', guide: '테이프를 제거하고 반듯하게 펴서 종이류로 배출하세요.' },
+  gray: { key: 'metal', label: '금속/캔 (Metal)', color: '#64748b', guide: '내용물을 비우고 압착하여 캔류로 배출하세요.' },
+  green: { key: 'glass', label: '유리 (Glass)', color: '#10b981', guide: '깨지지 않게 주의하며 병류로 분리배출하세요.' },
+  red: { key: 'food', label: '음식물 (Food)', color: '#ef4444', guide: '물기를 최대한 제거한 뒤 음식물 쓰레기로 배출하세요.' }
 };
 
 let webcamStream = null;
-let isScanning = false;
+let isScanning = true;
 let scanLoopId = null;
-let lastDetectedTag = null;
+let lastDetectedColor = null;
 let lastDetectTime = 0;
 
 const stats = {
@@ -23,20 +23,18 @@ const stats = {
 };
 
 const webcamEl = document.getElementById('webcam');
-const canvas = document.getElementById('preview-canvas');
+const canvas = document.getElementById('scan-canvas');
 const ctx = canvas.getContext('2d');
-const emptyStateEl = document.getElementById('empty-state');
-const resultBoxEl = document.getElementById('result-box');
-const statusPill = document.getElementById('model-status');
-const webcamBtn = document.getElementById('webcam-btn');
-const detectBtn = document.getElementById('detect-btn');
+const camStatusEl = document.getElementById('cam-status');
+const toggleCamBtn = document.getElementById('toggle-cam-btn');
 const resetStatsBtn = document.getElementById('reset-stats-btn');
-const imageUploadEl = document.getElementById('image-upload');
+const liveResultEl = document.getElementById('live-result');
+const targetLabelEl = document.getElementById('target-label');
 
-// 페이지 로드 시 바로 카메라 켜기 시도
+// 초기화 및 카메라 시작
 window.addEventListener('DOMContentLoaded', () => {
-  statusPill.textContent = '카메라 대기 중...';
   startCamera();
+  renderStats();
 });
 
 async function startCamera() {
@@ -46,31 +44,29 @@ async function startCamera() {
     });
     webcamEl.srcObject = webcamStream;
     webcamEl.hidden = false;
-    canvas.hidden = true;
-    emptyStateEl.style.display = 'none';
+    isScanning = true;
+    camStatusEl.textContent = '카메라 작동 중';
+    camStatusEl.className = 'badge ready';
+    toggleCamBtn.textContent = '⏹ 카메라 끄기';
     
     webcamEl.onloadeddata = () => {
-      statusPill.textContent = '카메라 스캔 중 (색상 라벨 인식)';
-      statusPill.classList.remove('loading');
-      statusPill.classList.add('ready');
-      webcamBtn.textContent = '⏹ 카메라 끄기';
-      isScanning = true;
       startScanLoop();
     };
   } catch (err) {
-    statusPill.textContent = '카메라 권한 필요';
-    statusPill.style.background = '#fee2e2';
-    statusPill.style.color = '#991b1b';
-    alert('카메라 접근 권한이 필요합니다. 브라우저 설정을 확인해주세요.');
+    camStatusEl.textContent = '카메라 권한 필요';
+    camStatusEl.className = 'badge';
+    camStatusEl.style.background = '#fee2e2';
+    camStatusEl.style.color = '#991b1b';
+    alert('카메라 접근 권한을 허용해주세요.');
   }
 }
 
-webcamBtn.addEventListener('click', () => {
+toggleCamBtn.addEventListener('click', () => {
   if (isScanning) {
     stopCamera();
-    webcamBtn.textContent = '📷 카메라 켜기';
-    statusPill.textContent = '카메라 중지됨';
-    statusPill.classList.remove('ready');
+    camStatusEl.textContent = '카메라 꺼짐';
+    camStatusEl.className = 'badge';
+    toggleCamBtn.textContent = '📷 카메라 켜기';
   } else {
     startCamera();
   }
@@ -86,10 +82,9 @@ function stopCamera() {
     webcamStream.getTracks().forEach(t => t.stop());
     webcamStream = null;
   }
-  webcamEl.hidden = true;
 }
 
-// 캔버스 실시간 스캔 루프
+// 실시간 스캔 루프
 function startScanLoop() {
   const scan = () => {
     if (!isScanning) return;
@@ -97,22 +92,18 @@ function startScanLoop() {
     if (webcamEl.readyState === webcamEl.HAVE_ENOUGH_DATA) {
       canvas.width = webcamEl.videoWidth || 640;
       canvas.height = webcamEl.videoHeight || 480;
-      canvas.hidden = false;
-      webcamEl.hidden = true;
 
-      // 1. 비디오 프레임 캔버스에 그리기
+      // 비디오 프레임 캔버스에 그리기
       ctx.drawImage(webcamEl, 0, 0, canvas.width, canvas.height);
 
-      // 2. 중앙 타겟 영역(초점 박스) 색상 분석하여 라벨 판별
+      // 중앙 타겟 영역 색상 분석
       const detectedColorKey = analyzeCenterColor();
+      updateTargetUI(detectedColorKey);
 
-      // 3. 화면에 가이드 박스 및 결과 오버레이 그리기
-      drawOverlay(detectedColorKey);
-
-      // 4. 감지된 라벨이 있으면 통계 및 결과 업데이트 (1.5초 쿨타임)
+      // 인식 결과 업데이트 (1.5초 쿨타임)
       const now = Date.now();
       if (detectedColorKey && (now - lastDetectTime > 1500)) {
-        updateDetectionResult(detectedColorKey);
+        registerDetection(detectedColorKey);
         lastDetectTime = now;
       }
     }
@@ -123,23 +114,19 @@ function startScanLoop() {
   scan();
 }
 
-// 화면 중앙 영역의 색상을 분석하여 색상 라벨 매칭
+// 중앙 100x100 영역 색상 분석
 function analyzeCenterColor() {
   const w = canvas.width;
   const h = canvas.height;
-  
-  // 중앙 100x100 영역 샘플링
-  const boxW = 120;
-  const boxH = 120;
-  const startX = (w - boxW) / 2;
-  const startY = (h - boxH) / 2;
+  const boxSize = 100;
+  const startX = (w - boxSize) / 2;
+  const startY = (h - boxSize) / 2;
 
   try {
-    const imgData = ctx.getImageData(startX, startY, boxW, boxH);
+    const imgData = ctx.getImageData(startX, startY, boxSize, boxSize);
     const data = imgData.data;
-    
     let rSum = 0, gSum = 0, bSum = 0;
-    const pixelCount = data.length / 4;
+    const count = data.length / 4;
 
     for (let i = 0; i < data.length; i += 4) {
       rSum += data[i];
@@ -147,25 +134,19 @@ function analyzeCenterColor() {
       bSum += data[i + 2];
     }
 
-    const avgR = rSum / pixelCount;
-    const avgG = gSum / pixelCount;
-    const avgB = bSum / pixelCount;
+    const r = rSum / count;
+    const g = gSum / count;
+    const b = bSum / count;
+    const brightness = (r + g + b) / 3;
 
-    // 밝기 필터 (너무 어둡거나 너무 밝으면 무시)
-    const brightness = (avgR + avgG + avgB) / 3;
-    if (brightness < 35 || brightness > 230) return null;
+    if (brightness < 30 || brightness > 230) return null;
 
-    // 색상 판별 로직 (RGB 비교)
-    // 파란색 라벨 (Plastic)
-    if (avgB > avgR + 30 && avgB > avgG + 20 && avgB > 80) return 'blue';
-    // 노란색 라벨 (Paper)
-    if (avgR > 130 && avgG > 120 && avgB < 100 && avgR > avgB + 40) return 'yellow';
-    // 초록색 라벨 (Glass)
-    if (avgG > avgR + 25 && avgG > avgB + 20 && avgG > 70) return 'green';
-    // 빨간색 라벨 (Food)
-    if (avgR > 130 && avgR > avgG + 30 && avgR > avgB + 30) return 'red';
-    // 회색/검정 라벨 (Metal)
-    if (Math.abs(avgR - avgG) < 20 && Math.abs(avgG - avgB) < 20 && brightness >= 50 && brightness <= 160) return 'gray';
+    // 색상 판별 조건
+    if (b > r + 30 && b > g + 20 && b > 70) return 'blue';     // 플라스틱
+    if (r > 120 && g > 110 && b < 100 && r > b + 35) return 'yellow'; // 종이
+    if (Math.abs(r - g) < 22 && Math.abs(g - b) < 22 && brightness >= 50 && brightness <= 170) return 'gray'; // 금속
+    if (g > r + 20 && g > b + 20 && g > 60) return 'green';    // 유리
+    if (r > 120 && r > g + 25 && r > b + 25) return 'red';     // 음식물
 
     return null;
   } catch (e) {
@@ -173,81 +154,60 @@ function analyzeCenterColor() {
   }
 }
 
-// 화면에 타겟 박스 및 결과 그리기
-function drawOverlay(colorKey) {
-  const w = canvas.width;
-  const h = canvas.height;
-  const boxW = 140;
-  const boxH = 140;
-  const startX = (w - boxW) / 2;
-  const startY = (h - boxH) / 2;
-
-  // 중앙 타겟 박스 (스캔 영역)
-  ctx.strokeStyle = colorKey ? COLOR_TAGS[colorKey].color : '#10b981';
-  ctx.lineWidth = 4;
-  ctx.strokeRect(startX, startY, boxW, boxH);
-
-  // 안내 텍스트
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
-  ctx.fillRect(w / 2 - 130, startY - 45, 260, 36);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 15px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-
+function updateTargetUI(colorKey) {
   if (colorKey) {
-    const info = COLOR_TAGS[colorKey];
-    ctx.fillText(`✅ 감지됨: ${info.label.split(' ')[0]}`, w / 2, startY - 27);
+    const info = CATEGORIES[colorKey];
+    targetLabelEl.textContent = `✅ ${info.label.split(' ')[0]} 감지됨`;
+    targetLabelEl.style.borderColor = info.color;
+    targetLabelEl.style.color = info.color;
   } else {
-    ctx.fillText('🔍 색상 라벨을 박스 안에 놓아주세요', w / 2, startY - 27);
+    targetLabelEl.textContent = '라벨을 박스 안에 맞추세요';
+    targetLabelEl.style.borderColor = '#334155';
+    targetLabelEl.style.color = '#fff';
   }
 }
 
-// 감지 결과 및 통계 업데이트
-function updateDetectionResult(colorKey) {
-  const tagInfo = COLOR_TAGS[colorKey];
-  const wasteKeys = { blue: 'plastic', yellow: 'paper', gray: 'metal', green: 'glass', red: 'food' };
-  const wasteKey = wasteKeys[colorKey];
-
-  stats[wasteKey]++;
+// 인식 결과 등록
+function registerDetection(colorKey) {
+  const info = CATEGORIES[colorKey];
+  stats[info.key]++;
   stats.total++;
 
-  // 결과 박스 업데이트
-  resultBoxEl.innerHTML = `
-    <div class="result-item" style="animation: fadeIn 0.3s;">
-      <div>
-        <span class="result-badge" style="background:${tagInfo.color}">${tagInfo.label}</span>
-        <div style="font-size:0.85rem; color:#52635a; margin-top:6px;">${tagInfo.guide}</div>
+  liveResultEl.innerHTML = `
+    <div class="active-result">
+      <div class="ar-left">
+        <span class="ar-tag" style="background:${info.color}">${info.label}</span>
+        <span class="ar-guide">${info.guide}</span>
       </div>
-      <strong style="color:${tagInfo.color}; font-size:1.1rem;">인식 완료!</strong>
+      <div class="ar-right" style="color:${info.color}">인식 완료!</div>
     </div>
   `;
 
   renderStats();
 }
 
-function renderStats() {
-  document.getElementById('total-count').textContent = stats.total;
-  document.getElementById('avg-conf').textContent = stats.total > 0 ? '98.5%' : '0%';
-
-  let topKey = '-';
-  let maxVal = 0;
-  const wasteNames = { plastic: '플라스틱', paper: '종이', metal: '금속', glass: '유리', food: '음식물' };
-  
-  Object.keys(wasteNames).forEach((k) => {
-    if (stats[k] > maxVal) {
-      maxVal = stats[k];
-      topKey = wasteNames[k];
-    }
+// 빠른 테스트 버튼 이벤트
+document.querySelectorAll('.q-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const colorKey = btn.dataset.color;
+    registerDetection(colorKey);
   });
-  document.getElementById('top-category').textContent = topKey;
+});
 
-  drawStatsChart();
+function renderStats() {
+  document.getElementById('total-badge').textContent = `총 ${stats.total}건`;
+  document.getElementById('count-plastic').textContent = stats.plastic;
+  document.getElementById('count-paper').textContent = stats.paper;
+  document.getElementById('count-metal').textContent = stats.metal;
+  document.getElementById('count-glass').textContent = stats.glass;
+  document.getElementById('count-food').textContent = stats.food;
+
+  drawChart();
 }
 
-function drawStatsChart() {
-  const chartCanvas = document.getElementById('stats-chart');
+// 미니 바 차트 그리기
+function drawChart() {
+  const chartCanvas = document.getElementById('bar-chart');
   if (!chartCanvas) return;
   const cctx = chartCanvas.getContext('2d');
   const w = chartCanvas.width;
@@ -258,48 +218,44 @@ function drawStatsChart() {
   const colors = ['#3b82f6', '#f59e0b', '#64748b', '#10b981', '#ef4444'];
   const labels = ['플라스틱', '종이', '금속', '유리', '음식물'];
   
-  const maxCount = Math.max(1, ...keys.map((k) => stats[k]));
-  const barW = 42;
+  const maxVal = Math.max(1, ...keys.map(k => stats[k]));
+  const barW = 38;
   const gap = (w - keys.length * barW) / (keys.length + 1);
-  const chartBottom = h - 36;
-  const maxBarH = h - 68;
+  const bottom = h - 28;
+  const maxH = h - 45;
 
   keys.forEach((k, idx) => {
     const x = gap + idx * (barW + gap);
     const val = stats[k];
-    const barH = (val / maxCount) * maxBarH;
-    const y = chartBottom - barH;
+    const barH = (val / maxVal) * maxH;
+    const y = bottom - barH;
 
+    // 바 그리기
     cctx.fillStyle = colors[idx];
     cctx.beginPath();
     cctx.roundRect(x, y, barW, Math.max(4, barH), 6);
     cctx.fill();
 
-    cctx.fillStyle = '#16241d';
-    cctx.font = 'bold 12px sans-serif';
+    // 수치 텍스트
+    cctx.fillStyle = '#f8fafc';
+    cctx.font = 'bold 11px sans-serif';
     cctx.textAlign = 'center';
-    cctx.fillText(val, x + barW / 2, y - 8);
+    cctx.fillText(val, x + barW / 2, y - 6);
 
-    cctx.fillStyle = '#52635a';
-    cctx.font = '12px sans-serif';
-    cctx.fillText(labels[idx], x + barW / 2, h - 14);
+    // 라벨 텍스트
+    cctx.fillStyle = '#94a3b8';
+    cctx.font = '11px sans-serif';
+    cctx.fillText(labels[idx], x + barW / 2, h - 8);
   });
 }
 
-// 수동 버튼 및 업로드 비활성화/안내 처리
-detectBtn.style.display = 'none';
-imageUploadEl.parentElement.style.display = 'none';
-
-document.querySelectorAll('.sample-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    const sampleMap = { plastic: 'blue', paper: 'yellow', metal: 'gray', glass: 'green', food: 'red' };
-    const key = sampleMap[btn.dataset.sample];
-    if (key) updateDetectionResult(key);
-  });
-});
-
 resetStatsBtn.addEventListener('click', () => {
   Object.keys(stats).forEach(k => stats[k] = 0);
-  resultBoxEl.innerHTML = '<div class="result-placeholder">카메라 중앙에 색상 라벨을 비추면<br />쓰레기 종류가 즉시 표시됩니다.</div>';
+  liveResultEl.innerHTML = `
+    <div class="placeholder-text">
+      <div class="p-icon">🎯</div>
+      <p>카메라 중앙 박스에 색상 라벨을 비추거나<br />위의 빠른 테스트 버튼을 눌러보세요.</p>
+    </div>
+  `;
   renderStats();
 });
