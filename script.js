@@ -35,6 +35,9 @@ let model = null;
 let webcamStream = null;
 let isWebcamActive = false;
 let currentSampleKey = null;
+let detectionLoopId = null;
+let lastDetections = [];
+let lastStatsUpdate = 0;
 
 const stats = {
   plastic: 0,
@@ -80,6 +83,7 @@ imageUploadEl.addEventListener('change', (e) => {
   const file = e.target.files[0];
   if (!file) return;
   stopWebcam();
+  stopDetectionLoop();
   currentSampleKey = null;
 
   const reader = new FileReader();
@@ -111,6 +115,11 @@ webcamBtn.addEventListener('click', async () => {
     currentSampleKey = null;
     webcamBtn.textContent = '⏹ 카메라 끄기';
     detectBtn.disabled = false;
+    
+    // 웹캠 준비되면 실시간 감지 루프 시작
+    webcamEl.onloadeddata = () => {
+      startDetectionLoop();
+    };
   } catch (err) {
     alert('카메라에 접근할 수 없습니다. 브라우저 권한을 확인하거나 이미지 업로드를 이용하세요.');
   }
@@ -125,68 +134,96 @@ function stopWebcam() {
   webcamEl.hidden = true;
   canvas.hidden = false;
   webcamBtn.textContent = '📷 카메라 켜기';
+  stopDetectionLoop();
+  webcamEl.onloadeddata = null;
 }
 
-// 샘플 버튼 처리 (외부 이미지 없이 캔버스에 직접 샘플 오브젝트 그리기)
-document.querySelectorAll('.sample-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    stopWebcam();
-    const key = btn.dataset.sample;
-    currentSampleKey = key;
-    drawSampleGraphic(key);
-    detectBtn.disabled = false;
-    runDetection();
-  });
-});
-
-function drawImageToCanvas(img) {
-  const maxW = 640;
-  const scale = Math.min(1, maxW / img.width);
-  canvas.width = img.width * scale;
-  canvas.height = img.height * scale;
-  canvas.hidden = false;
-  emptyStateEl.style.display = 'none';
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+function startDetectionLoop() {
+  if (detectionLoopId) return;
+  
+  const runLoop = async () => {
+    if (!isWebcamActive) return;
+    
+    // 캔버스 크기 설정 (비디오 크기에 맞춤)
+    if (webcamEl.videoWidth > 0) {
+      canvas.width = webcamEl.videoWidth;
+      canvas.height = webcamEl.videoHeight;
+      canvas.hidden = false;
+      webcamEl.hidden = true; // 비디오 숨기고 캔버스만 표시
+      
+      // 현재 프레임 그리기
+      ctx.drawImage(webcamEl, 0, 0, canvas.width, canvas.height);
+      
+      // AI 감지 실행
+      await runRealtimeDetection();
+    }
+    
+    detectionLoopId = requestAnimationFrame(runLoop);
+  };
+  
+  runLoop();
 }
 
-function drawSampleGraphic(key) {
-  canvas.width = 560;
-  canvas.height = 340;
-  canvas.hidden = false;
-  emptyStateEl.style.display = 'none';
-
-  // 배경
-  ctx.fillStyle = '#1e293b';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  const info = CATEGORIES[key];
-  ctx.fillStyle = info.color;
-  ctx.beginPath();
-  ctx.roundRect(170, 65, 220, 210, 22);
-  ctx.fill();
-
-  const icons = { plastic: '🧴', paper: '📦', metal: '🥫', glass: '🍾', food: '🍎' };
-  ctx.font = '84px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(icons[key], 280, 160);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 20px sans-serif';
-  ctx.fillText(info.label, 280, 245);
+function stopDetectionLoop() {
+  if (detectionLoopId) {
+    cancelAnimationFrame(detectionLoopId);
+    detectionLoopId = null;
+  }
 }
 
-// AI 분석 실행
+// 실시간 감지 (웹캠용)
+async function runRealtimeDetection() {
+  if (!model) return;
+  
+  try {
+    const preds = await model.detect(canvas);
+    const detections = preds
+      .filter(p => p.score > 0.5) // 신뢰도 50% 이상만
+      .map((p) => {
+        const cat = COCO_TO_WASTE[p.class] || 'plastic';
+        return {
+          category: cat,
+          rawLabel: p.class,
+          score: p.score,
+          bbox: p.bbox
+        };
+      });
+    
+    lastDetections = detections;
+    drawDetections(detections);
+    
+    // 1초마다 통계 업데이트 (중복 방지)
+    const now = Date.now();
+    if (now - lastStatsUpdate > 1000 && detections.length > 0) {
+      updateResultsAndStats(detections);
+      lastStatsUpdate = now;
+    }
+  } catch (err) {
+    console.log('Detection error:', err);
+  }
+}
+
+// 버튼 클릭 시 수동 감지 (이미지/샘플용)
 detectBtn.addEventListener('click', runDetection);
 
 async function runDetection() {
   if (isWebcamActive) {
-    canvas.width = webcamEl.videoWidth || 560;
-    canvas.height = webcamEl.videoHeight || 340;
-    ctx.drawImage(webcamEl, 0, 0, canvas.width, canvas.height);
-    canvas.hidden = false;
+    // 웹캠 모드에서는 캔버스에 현재 프레임 캡처 후 1회 감지
+    if (webcamEl.videoWidth > 0) {
+      canvas.width = webcamEl.videoWidth;
+      canvas.height = webcamEl.videoHeight;
+      canvas.hidden = false;
+      ctx.drawImage(webcamEl, 0, 0, canvas.width, canvas.height);
+    }
+    await runRealtimeDetection();
+    // 수동 클릭 시에도 통계 업데이트
+    if (lastDetections.length > 0) {
+      updateResultsAndStats(lastDetections);
+    }
+    return;
   }
-
+  
+  // 이미지/샘플 모드
   let detections = [];
 
   if (currentSampleKey) {
@@ -225,6 +262,55 @@ async function runDetection() {
   updateResultsAndStats(detections);
 }
 
+// 샘플 버튼 처리
+document.querySelectorAll('.sample-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    stopWebcam();
+    stopDetectionLoop();
+    const key = btn.dataset.sample;
+    currentSampleKey = key;
+    drawSampleGraphic(key);
+    detectBtn.disabled = false;
+    runDetection();
+  });
+});
+
+function drawImageToCanvas(img) {
+  const maxW = 640;
+  const scale = Math.min(1, maxW / img.width);
+  canvas.width = img.width * scale;
+  canvas.height = img.height * scale;
+  canvas.hidden = false;
+  emptyStateEl.style.display = 'none';
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+}
+
+function drawSampleGraphic(key) {
+  canvas.width = 560;
+  canvas.height = 340;
+  canvas.hidden = false;
+  emptyStateEl.style.display = 'none';
+
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const info = CATEGORIES[key];
+  ctx.fillStyle = info.color;
+  ctx.beginPath();
+  ctx.roundRect(170, 65, 220, 210, 22);
+  ctx.fill();
+
+  const icons = { plastic: '🧴', paper: '📦', metal: '🥫', glass: '🍾', food: '🍎' };
+  ctx.font = '84px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(icons[key], 280, 160);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.fillText(info.label, 280, 245);
+}
+
 function guessCategoryFromCanvas() {
   const keys = Object.keys(CATEGORIES);
   const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
@@ -245,23 +331,40 @@ function guessCategoryFromCanvas() {
   return keys[Math.floor(Math.random() * keys.length)];
 }
 
+// 감지 결과 그리기 (박스 + 라벨)
 function drawDetections(detections) {
+  // 캔버스 다시 그리기 (웹캠 모드에서는 프레임 유지)
+  if (!isWebcamActive || !currentSampleKey) {
+    // 이미지/샘플 모드에서는 원본 이미지 유지 필요
+    // 웹캠 모드는 runRealtimeDetection에서 이미 그림
+  }
+  
   detections.forEach((det) => {
     const [x, y, w, h] = det.bbox;
     const cat = CATEGORIES[det.category];
+    
+    // 박스 그리기
     ctx.strokeStyle = cat.color;
     ctx.lineWidth = 3;
     ctx.strokeRect(x, y, w, h);
-
+    
+    // 라벨 배경
     const text = `${cat.label} ${(det.score * 100).toFixed(1)}%`;
-    ctx.font = 'bold 14px sans-serif';
-    const textW = ctx.measureText(text).width + 14;
+    ctx.font = 'bold 16px sans-serif';
+    const textW = ctx.measureText(text).width + 20;
+    const textH = 28;
+    const labelY = Math.max(textH, y - 8);
+    
     ctx.fillStyle = cat.color;
-    ctx.fillRect(x, Math.max(0, y - 24), textW, 24);
+    ctx.beginPath();
+    ctx.roundRect(x, labelY - textH, textW, textH, 6);
+    ctx.fill();
+    
+    // 라벨 텍스트
     ctx.fillStyle = '#ffffff';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(text, x + 7, Math.max(12, y - 12));
+    ctx.fillText(text, x + 10, labelY - textH / 2);
   });
 }
 
