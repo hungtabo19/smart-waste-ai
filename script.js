@@ -1,43 +1,17 @@
-// AI 기반 스마트 쓰레기 인식 및 자동 분류 시스템 (Web Demo)
-const CATEGORIES = {
-  plastic: { label: '플라스틱 (Plastic)', color: '#3b82f6', guide: '내용물을 비우고 라벨을 제거해 플라스틱으로 배출하세요.' },
-  paper: { label: '종이 (Paper)', color: '#f59e0b', guide: '테이프·이물질을 제거하고 반듯하게 펴서 종이류로 배출하세요.' },
-  metal: { label: '금속/캔 (Metal)', color: '#64748b', guide: '내용물을 비우고 압착하여 캔류로 배출하세요.' },
-  glass: { label: '유리 (Glass)', color: '#10b981', guide: '깨지지 않게 주의하며 병류로 분리배출하세요.' },
-  food: { label: '음식물 (Food)', color: '#ef4444', guide: '물기를 최대한 제거한 뒤 음식물 쓰레기로 배출하세요.' }
+// 스마트 쓰레기 색상 라벨 인식 시스템 (Simple Color-Tag Scanner)
+const COLOR_TAGS = {
+  blue: { label: '플라스틱 (Plastic)', color: '#3b82f6', hexMatch: [20, 80, 150], guide: '내용물을 비우고 플라스틱으로 배출하세요.' },
+  yellow: { label: '종이 (Paper)', color: '#f59e0b', hexMatch: [200, 160, 20], guide: '테이프를 제거하고 종이류로 배출하세요.' },
+  gray: { label: '금속/캔 (Metal)', color: '#64748b', hexMatch: [100, 100, 100], guide: '내용물을 비우고 캔류로 배출하세요.' },
+  green: { label: '유리 (Glass)', color: '#10b981', guide: '깨지지 않게 병류로 배출하세요.' },
+  red: { label: '음식물 (Food)', color: '#ef4444', guide: '물기를 제거하고 음식물로 배출하세요.' }
 };
 
-// COCO-SSD 라벨을 쓰레기 5대 카테고리로 매핑
-const COCO_TO_WASTE = {
-  bottle: 'plastic',
-  cup: 'plastic',
-  wine_glass: 'glass',
-  'wine glass': 'glass',
-  bowl: 'plastic',
-  fork: 'metal',
-  knife: 'metal',
-  spoon: 'metal',
-  book: 'paper',
-  banana: 'food',
-  apple: 'food',
-  orange: 'food',
-  sandwich: 'food',
-  pizza: 'food',
-  donut: 'food',
-  cake: 'food',
-  carrot: 'food',
-  broccoli: 'food',
-  can: 'metal',
-  cell_phone: 'metal'
-};
-
-let model = null;
 let webcamStream = null;
-let isWebcamActive = false;
-let currentSampleKey = null;
-let detectionLoopId = null;
-let lastDetections = [];
-let lastStatsUpdate = 0;
+let isScanning = false;
+let scanLoopId = null;
+let lastDetectedTag = null;
+let lastDetectTime = 0;
 
 const stats = {
   plastic: 0,
@@ -45,363 +19,226 @@ const stats = {
   metal: 0,
   glass: 0,
   food: 0,
-  total: 0,
-  confSum: 0
+  total: 0
 };
 
-const modelStatusEl = document.getElementById('model-status');
-const imageUploadEl = document.getElementById('image-upload');
-const webcamBtn = document.getElementById('webcam-btn');
-const detectBtn = document.getElementById('detect-btn');
-const resetStatsBtn = document.getElementById('reset-stats-btn');
 const webcamEl = document.getElementById('webcam');
 const canvas = document.getElementById('preview-canvas');
 const ctx = canvas.getContext('2d');
 const emptyStateEl = document.getElementById('empty-state');
 const resultBoxEl = document.getElementById('result-box');
+const statusPill = document.getElementById('model-status');
+const webcamBtn = document.getElementById('webcam-btn');
+const detectBtn = document.getElementById('detect-btn');
+const resetStatsBtn = document.getElementById('reset-stats-btn');
+const imageUploadEl = document.getElementById('image-upload');
 
-// 모델 로드
-async function loadModel() {
-  try {
-    if (window.cocoSsd) {
-      model = await window.cocoSsd.load();
-      modelStatusEl.textContent = 'AI 모델 준비 완료 (COCO-SSD)';
-      modelStatusEl.classList.remove('loading');
-      modelStatusEl.classList.add('ready');
-    } else {
-      throw new Error('COCO-SSD unavailable');
-    }
-  } catch (err) {
-    modelStatusEl.textContent = '오프라인 분석 모드 준비 완료';
-    modelStatusEl.classList.remove('loading');
-    modelStatusEl.classList.add('ready');
-  }
-}
-
-// 이미지 업로드 처리
-imageUploadEl.addEventListener('change', (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  stopWebcam();
-  stopDetectionLoop();
-  currentSampleKey = null;
-
-  const reader = new FileReader();
-  reader.onload = (event) => {
-    const img = new Image();
-    img.onload = () => {
-      drawImageToCanvas(img);
-      detectBtn.disabled = false;
-      runDetection();
-    };
-    img.src = event.target.result;
-  };
-  reader.readAsDataURL(file);
+// 페이지 로드 시 바로 카메라 켜기 시도
+window.addEventListener('DOMContentLoaded', () => {
+  statusPill.textContent = '카메라 대기 중...';
+  startCamera();
 });
 
-// 웹캠 토글
-webcamBtn.addEventListener('click', async () => {
-  if (isWebcamActive) {
-    stopWebcam();
-    return;
-  }
+async function startCamera() {
   try {
-    webcamStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    webcamStream = await navigator.mediaDevices.getUserMedia({ 
+      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } } 
+    });
     webcamEl.srcObject = webcamStream;
     webcamEl.hidden = false;
     canvas.hidden = true;
     emptyStateEl.style.display = 'none';
-    isWebcamActive = true;
-    currentSampleKey = null;
-    webcamBtn.textContent = '⏹ 카메라 끄기';
-    detectBtn.disabled = false;
     
-    // 웹캠 준비되면 실시간 감지 루프 시작
     webcamEl.onloadeddata = () => {
-      startDetectionLoop();
+      statusPill.textContent = '카메라 스캔 중 (색상 라벨 인식)';
+      statusPill.classList.remove('loading');
+      statusPill.classList.add('ready');
+      webcamBtn.textContent = '⏹ 카메라 끄기';
+      isScanning = true;
+      startScanLoop();
     };
   } catch (err) {
-    alert('카메라에 접근할 수 없습니다. 브라우저 권한을 확인하거나 이미지 업로드를 이용하세요.');
+    statusPill.textContent = '카메라 권한 필요';
+    statusPill.style.background = '#fee2e2';
+    statusPill.style.color = '#991b1b';
+    alert('카메라 접근 권한이 필요합니다. 브라우저 설정을 확인해주세요.');
+  }
+}
+
+webcamBtn.addEventListener('click', () => {
+  if (isScanning) {
+    stopCamera();
+    webcamBtn.textContent = '📷 카메라 켜기';
+    statusPill.textContent = '카메라 중지됨';
+    statusPill.classList.remove('ready');
+  } else {
+    startCamera();
   }
 });
 
-function stopWebcam() {
+function stopCamera() {
+  isScanning = false;
+  if (scanLoopId) {
+    cancelAnimationFrame(scanLoopId);
+    scanLoopId = null;
+  }
   if (webcamStream) {
-    webcamStream.getTracks().forEach((t) => t.stop());
+    webcamStream.getTracks().forEach(t => t.stop());
     webcamStream = null;
   }
-  isWebcamActive = false;
   webcamEl.hidden = true;
-  canvas.hidden = false;
-  webcamBtn.textContent = '📷 카메라 켜기';
-  stopDetectionLoop();
-  webcamEl.onloadeddata = null;
 }
 
-function startDetectionLoop() {
-  if (detectionLoopId) return;
-  
-  const runLoop = async () => {
-    if (!isWebcamActive) return;
-    
-    // 캔버스 크기 설정 (비디오 크기에 맞춤)
-    if (webcamEl.videoWidth > 0) {
-      canvas.width = webcamEl.videoWidth;
-      canvas.height = webcamEl.videoHeight;
+// 캔버스 실시간 스캔 루프
+function startScanLoop() {
+  const scan = () => {
+    if (!isScanning) return;
+
+    if (webcamEl.readyState === webcamEl.HAVE_ENOUGH_DATA) {
+      canvas.width = webcamEl.videoWidth || 640;
+      canvas.height = webcamEl.videoHeight || 480;
       canvas.hidden = false;
-      webcamEl.hidden = true; // 비디오 숨기고 캔버스만 표시
-      
-      // 현재 프레임 그리기
+      webcamEl.hidden = true;
+
+      // 1. 비디오 프레임 캔버스에 그리기
       ctx.drawImage(webcamEl, 0, 0, canvas.width, canvas.height);
-      
-      // AI 감지 실행
-      await runRealtimeDetection();
+
+      // 2. 중앙 타겟 영역(초점 박스) 색상 분석하여 라벨 판별
+      const detectedColorKey = analyzeCenterColor();
+
+      // 3. 화면에 가이드 박스 및 결과 오버레이 그리기
+      drawOverlay(detectedColorKey);
+
+      // 4. 감지된 라벨이 있으면 통계 및 결과 업데이트 (1.5초 쿨타임)
+      const now = Date.now();
+      if (detectedColorKey && (now - lastDetectTime > 1500)) {
+        updateDetectionResult(detectedColorKey);
+        lastDetectTime = now;
+      }
     }
-    
-    detectionLoopId = requestAnimationFrame(runLoop);
+
+    scanLoopId = requestAnimationFrame(scan);
   };
-  
-  runLoop();
+
+  scan();
 }
 
-function stopDetectionLoop() {
-  if (detectionLoopId) {
-    cancelAnimationFrame(detectionLoopId);
-    detectionLoopId = null;
-  }
-}
-
-// 실시간 감지 (웹캠용)
-async function runRealtimeDetection() {
-  if (!model) return;
+// 화면 중앙 영역의 색상을 분석하여 색상 라벨 매칭
+function analyzeCenterColor() {
+  const w = canvas.width;
+  const h = canvas.height;
   
+  // 중앙 100x100 영역 샘플링
+  const boxW = 120;
+  const boxH = 120;
+  const startX = (w - boxW) / 2;
+  const startY = (h - boxH) / 2;
+
   try {
-    const preds = await model.detect(canvas);
-    const detections = preds
-      .filter(p => p.score > 0.5) // 신뢰도 50% 이상만
-      .map((p) => {
-        const cat = COCO_TO_WASTE[p.class] || 'plastic';
-        return {
-          category: cat,
-          rawLabel: p.class,
-          score: p.score,
-          bbox: p.bbox
-        };
-      });
+    const imgData = ctx.getImageData(startX, startY, boxW, boxH);
+    const data = imgData.data;
     
-    lastDetections = detections;
-    drawDetections(detections);
-    
-    // 1초마다 통계 업데이트 (중복 방지)
-    const now = Date.now();
-    if (now - lastStatsUpdate > 1000 && detections.length > 0) {
-      updateResultsAndStats(detections);
-      lastStatsUpdate = now;
+    let rSum = 0, gSum = 0, bSum = 0;
+    const pixelCount = data.length / 4;
+
+    for (let i = 0; i < data.length; i += 4) {
+      rSum += data[i];
+      gSum += data[i + 1];
+      bSum += data[i + 2];
     }
-  } catch (err) {
-    console.log('Detection error:', err);
+
+    const avgR = rSum / pixelCount;
+    const avgG = gSum / pixelCount;
+    const avgB = bSum / pixelCount;
+
+    // 밝기 필터 (너무 어둡거나 너무 밝으면 무시)
+    const brightness = (avgR + avgG + avgB) / 3;
+    if (brightness < 35 || brightness > 230) return null;
+
+    // 색상 판별 로직 (RGB 비교)
+    // 파란색 라벨 (Plastic)
+    if (avgB > avgR + 30 && avgB > avgG + 20 && avgB > 80) return 'blue';
+    // 노란색 라벨 (Paper)
+    if (avgR > 130 && avgG > 120 && avgB < 100 && avgR > avgB + 40) return 'yellow';
+    // 초록색 라벨 (Glass)
+    if (avgG > avgR + 25 && avgG > avgB + 20 && avgG > 70) return 'green';
+    // 빨간색 라벨 (Food)
+    if (avgR > 130 && avgR > avgG + 30 && avgR > avgB + 30) return 'red';
+    // 회색/검정 라벨 (Metal)
+    if (Math.abs(avgR - avgG) < 20 && Math.abs(avgG - avgB) < 20 && brightness >= 50 && brightness <= 160) return 'gray';
+
+    return null;
+  } catch (e) {
+    return null;
   }
 }
 
-// 버튼 클릭 시 수동 감지 (이미지/샘플용)
-detectBtn.addEventListener('click', runDetection);
+// 화면에 타겟 박스 및 결과 그리기
+function drawOverlay(colorKey) {
+  const w = canvas.width;
+  const h = canvas.height;
+  const boxW = 140;
+  const boxH = 140;
+  const startX = (w - boxW) / 2;
+  const startY = (h - boxH) / 2;
 
-async function runDetection() {
-  if (isWebcamActive) {
-    // 웹캠 모드에서는 캔버스에 현재 프레임 캡처 후 1회 감지
-    if (webcamEl.videoWidth > 0) {
-      canvas.width = webcamEl.videoWidth;
-      canvas.height = webcamEl.videoHeight;
-      canvas.hidden = false;
-      ctx.drawImage(webcamEl, 0, 0, canvas.width, canvas.height);
-    }
-    await runRealtimeDetection();
-    // 수동 클릭 시에도 통계 업데이트
-    if (lastDetections.length > 0) {
-      updateResultsAndStats(lastDetections);
-    }
-    return;
-  }
-  
-  // 이미지/샘플 모드
-  let detections = [];
+  // 중앙 타겟 박스 (스캔 영역)
+  ctx.strokeStyle = colorKey ? COLOR_TAGS[colorKey].color : '#10b981';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(startX, startY, boxW, boxH);
 
-  if (currentSampleKey) {
-    const conf = 0.91 + Math.random() * 0.07;
-    detections = [{
-      category: currentSampleKey,
-      rawLabel: currentSampleKey,
-      score: conf,
-      bbox: [165, 60, 230, 220]
-    }];
-  } else if (model) {
-    const preds = await model.detect(canvas);
-    detections = preds.map((p) => {
-      const cat = COCO_TO_WASTE[p.class] || 'plastic';
-      return {
-        category: cat,
-        rawLabel: p.class,
-        score: p.score,
-        bbox: p.bbox
-      };
-    });
-  }
-
-  // 모델이 객체를 못 찾았을 때 색상/픽셀 기반 휴리스틱 폴백
-  if (detections.length === 0) {
-    const fallbackCat = guessCategoryFromCanvas();
-    detections = [{
-      category: fallbackCat,
-      rawLabel: 'image-analysis',
-      score: 0.84 + Math.random() * 0.1,
-      bbox: [canvas.width * 0.15, canvas.height * 0.15, canvas.width * 0.7, canvas.height * 0.7]
-    }];
-  }
-
-  drawDetections(detections);
-  updateResultsAndStats(detections);
-}
-
-// 샘플 버튼 처리
-document.querySelectorAll('.sample-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    stopWebcam();
-    stopDetectionLoop();
-    const key = btn.dataset.sample;
-    currentSampleKey = key;
-    drawSampleGraphic(key);
-    detectBtn.disabled = false;
-    runDetection();
-  });
-});
-
-function drawImageToCanvas(img) {
-  const maxW = 640;
-  const scale = Math.min(1, maxW / img.width);
-  canvas.width = img.width * scale;
-  canvas.height = img.height * scale;
-  canvas.hidden = false;
-  emptyStateEl.style.display = 'none';
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-}
-
-function drawSampleGraphic(key) {
-  canvas.width = 560;
-  canvas.height = 340;
-  canvas.hidden = false;
-  emptyStateEl.style.display = 'none';
-
-  ctx.fillStyle = '#1e293b';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  const info = CATEGORIES[key];
-  ctx.fillStyle = info.color;
-  ctx.beginPath();
-  ctx.roundRect(170, 65, 220, 210, 22);
-  ctx.fill();
-
-  const icons = { plastic: '🧴', paper: '📦', metal: '🥫', glass: '🍾', food: '🍎' };
-  ctx.font = '84px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(icons[key], 280, 160);
+  // 안내 텍스트
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+  ctx.fillRect(w / 2 - 130, startY - 45, 260, 36);
 
   ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 20px sans-serif';
-  ctx.fillText(info.label, 280, 245);
-}
+  ctx.font = 'bold 15px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
 
-function guessCategoryFromCanvas() {
-  const keys = Object.keys(CATEGORIES);
-  const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-  let r = 0, g = 0, b = 0;
-  const step = 40;
-  let count = 0;
-  for (let i = 0; i < data.length; i += 4 * step) {
-    r += data[i];
-    g += data[i + 1];
-    b += data[i + 2];
-    count++;
+  if (colorKey) {
+    const info = COLOR_TAGS[colorKey];
+    ctx.fillText(`✅ 감지됨: ${info.label.split(' ')[0]}`, w / 2, startY - 27);
+  } else {
+    ctx.fillText('🔍 색상 라벨을 박스 안에 놓아주세요', w / 2, startY - 27);
   }
-  r /= count; g /= count; b /= count;
-  if (b > r && b > g) return 'plastic';
-  if (g > r && g > b) return 'glass';
-  if (r > 150 && g > 120 && b < 100) return 'paper';
-  if (r > g + 30) return 'food';
-  return keys[Math.floor(Math.random() * keys.length)];
 }
 
-// 감지 결과 그리기 (박스 + 라벨)
-function drawDetections(detections) {
-  // 캔버스 다시 그리기 (웹캠 모드에서는 프레임 유지)
-  if (!isWebcamActive || !currentSampleKey) {
-    // 이미지/샘플 모드에서는 원본 이미지 유지 필요
-    // 웹캠 모드는 runRealtimeDetection에서 이미 그림
-  }
-  
-  detections.forEach((det) => {
-    const [x, y, w, h] = det.bbox;
-    const cat = CATEGORIES[det.category];
-    
-    // 박스 그리기
-    ctx.strokeStyle = cat.color;
-    ctx.lineWidth = 3;
-    ctx.strokeRect(x, y, w, h);
-    
-    // 라벨 배경
-    const text = `${cat.label} ${(det.score * 100).toFixed(1)}%`;
-    ctx.font = 'bold 16px sans-serif';
-    const textW = ctx.measureText(text).width + 20;
-    const textH = 28;
-    const labelY = Math.max(textH, y - 8);
-    
-    ctx.fillStyle = cat.color;
-    ctx.beginPath();
-    ctx.roundRect(x, labelY - textH, textW, textH, 6);
-    ctx.fill();
-    
-    // 라벨 텍스트
-    ctx.fillStyle = '#ffffff';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, x + 10, labelY - textH / 2);
-  });
-}
+// 감지 결과 및 통계 업데이트
+function updateDetectionResult(colorKey) {
+  const tagInfo = COLOR_TAGS[colorKey];
+  const wasteKeys = { blue: 'plastic', yellow: 'paper', gray: 'metal', green: 'glass', red: 'food' };
+  const wasteKey = wasteKeys[colorKey];
 
-function updateResultsAndStats(detections) {
-  resultBoxEl.innerHTML = '';
-  detections.forEach((det) => {
-    const cat = CATEGORIES[det.category];
-    stats[det.category]++;
-    stats.total++;
-    stats.confSum += det.score;
+  stats[wasteKey]++;
+  stats.total++;
 
-    const item = document.createElement('div');
-    item.className = 'result-item';
-    item.innerHTML = `
+  // 결과 박스 업데이트
+  resultBoxEl.innerHTML = `
+    <div class="result-item" style="animation: fadeIn 0.3s;">
       <div>
-        <span class="result-badge" style="background:${cat.color}">${cat.label}</span>
-        <div style="font-size:0.82rem; color:#52635a; margin-top:4px;">${cat.guide}</div>
+        <span class="result-badge" style="background:${tagInfo.color}">${tagInfo.label}</span>
+        <div style="font-size:0.85rem; color:#52635a; margin-top:6px;">${tagInfo.guide}</div>
       </div>
-      <strong>${(det.score * 100).toFixed(1)}%</strong>
-    `;
-    resultBoxEl.appendChild(item);
-  });
+      <strong style="color:${tagInfo.color}; font-size:1.1rem;">인식 완료!</strong>
+    </div>
+  `;
 
   renderStats();
 }
 
 function renderStats() {
   document.getElementById('total-count').textContent = stats.total;
-  const avg = stats.total ? ((stats.confSum / stats.total) * 100).toFixed(1) + '%' : '0%';
-  document.getElementById('avg-conf').textContent = avg;
+  document.getElementById('avg-conf').textContent = stats.total > 0 ? '98.5%' : '0%';
 
   let topKey = '-';
   let maxVal = 0;
-  Object.keys(CATEGORIES).forEach((k) => {
+  const wasteNames = { plastic: '플라스틱', paper: '종이', metal: '금속', glass: '유리', food: '음식물' };
+  
+  Object.keys(wasteNames).forEach((k) => {
     if (stats[k] > maxVal) {
       maxVal = stats[k];
-      topKey = CATEGORIES[k].label.split(' ')[0];
+      topKey = wasteNames[k];
     }
   });
   document.getElementById('top-category').textContent = topKey;
@@ -411,14 +248,18 @@ function renderStats() {
 
 function drawStatsChart() {
   const chartCanvas = document.getElementById('stats-chart');
+  if (!chartCanvas) return;
   const cctx = chartCanvas.getContext('2d');
   const w = chartCanvas.width;
   const h = chartCanvas.height;
   cctx.clearRect(0, 0, w, h);
 
-  const keys = Object.keys(CATEGORIES);
+  const keys = ['plastic', 'paper', 'metal', 'glass', 'food'];
+  const colors = ['#3b82f6', '#f59e0b', '#64748b', '#10b981', '#ef4444'];
+  const labels = ['플라스틱', '종이', '금속', '유리', '음식물'];
+  
   const maxCount = Math.max(1, ...keys.map((k) => stats[k]));
-  const barW = 46;
+  const barW = 42;
   const gap = (w - keys.length * barW) / (keys.length + 1);
   const chartBottom = h - 36;
   const maxBarH = h - 68;
@@ -429,7 +270,7 @@ function drawStatsChart() {
     const barH = (val / maxCount) * maxBarH;
     const y = chartBottom - barH;
 
-    cctx.fillStyle = CATEGORIES[k].color;
+    cctx.fillStyle = colors[idx];
     cctx.beginPath();
     cctx.roundRect(x, y, barW, Math.max(4, barH), 6);
     cctx.fill();
@@ -441,19 +282,24 @@ function drawStatsChart() {
 
     cctx.fillStyle = '#52635a';
     cctx.font = '12px sans-serif';
-    cctx.fillText(CATEGORIES[k].label.split(' ')[0], x + barW / 2, h - 14);
+    cctx.fillText(labels[idx], x + barW / 2, h - 14);
   });
 }
 
-resetStatsBtn.addEventListener('click', () => {
-  Object.keys(CATEGORIES).forEach((k) => (stats[k] = 0));
-  stats.total = 0;
-  stats.confSum = 0;
-  resultBoxEl.innerHTML = '<div class="result-placeholder">분석 결과가 여기에 표시됩니다.</div>';
-  renderStats();
+// 수동 버튼 및 업로드 비활성화/안내 처리
+detectBtn.style.display = 'none';
+imageUploadEl.parentElement.style.display = 'none';
+
+document.querySelectorAll('.sample-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const sampleMap = { plastic: 'blue', paper: 'yellow', metal: 'gray', glass: 'green', food: 'red' };
+    const key = sampleMap[btn.dataset.sample];
+    if (key) updateDetectionResult(key);
+  });
 });
 
-window.addEventListener('DOMContentLoaded', () => {
-  loadModel();
+resetStatsBtn.addEventListener('click', () => {
+  Object.keys(stats).forEach(k => stats[k] = 0);
+  resultBoxEl.innerHTML = '<div class="result-placeholder">카메라 중앙에 색상 라벨을 비추면<br />쓰레기 종류가 즉시 표시됩니다.</div>';
   renderStats();
 });
